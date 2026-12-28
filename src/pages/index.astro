@@ -461,6 +461,7 @@ const showIntro = isEntry && Boolean(introSource) && introMaxSeconds > 0;
 
   <script>
     import type JASSUB from "jassub";
+    import defaultSubtitleFontUrl from "jassub/dist/default.woff2?url";
     import type { MoviElement, SubtitleRenderer as MoviSubtitleRenderer, SubtitleTrack as MoviSubtitleTrack } from "movi-player/element";
     import type { PlaysVideoEngine } from "playsvideo";
     import { buildLyrics, type LyricCue, type LyricWord } from "../lib/lrc";
@@ -834,16 +835,17 @@ const showIntro = isEntry && Boolean(introSource) && introMaxSeconds > 0;
       const shadow = d.movi.shadowRoot;
       if (!shadow) return;
       installMoviDoubleClickHandler(shadow);
+      void Promise.resolve().then(() => loadLocalFontManifest()).then((manifest) => {
+        const url = findLocalFontUrl(manifest, "Noto Serif JP");
+        if (!url || document.querySelector("#rp-movi-subtitle-font")) return;
+        const font = document.createElement("style");
+        font.id = "rp-movi-subtitle-font";
+        font.textContent = `@font-face { font-family: "Noto Serif JP"; src: url(${JSON.stringify(url)}); font-weight: 400; font-style: normal; font-display: swap; }`;
+        document.head.appendChild(font);
+      });
       if (shadow.querySelector("#rp-movi-subtitle-tuning")) {
         installMoviMenuLocalization();
         return;
-      }
-      if (!document.querySelector("#rp-movi-subtitle-font")) {
-        const font = document.createElement("link");
-        font.id = "rp-movi-subtitle-font";
-        font.rel = "stylesheet";
-        font.href = "https://fonts.googleapis.com/css2?family=Noto+Serif+JP:wght@400;500;600;700&display=swap";
-        document.head.appendChild(font);
       }
       const style = document.createElement("style");
       style.id = "rp-movi-subtitle-tuning";
@@ -1219,30 +1221,156 @@ const showIntro = isEntry && Boolean(introSource) && introMaxSeconds > 0;
       else history.pushState(state, "", next);
     }
     const isFileRoute = (path: string) => /\.[a-z0-9]{1,12}$/i.test(path.split("/").pop() || "");
+    type LocalFontManifest = Record<string, string>;
+    let localFontManifestPromise: Promise<LocalFontManifest> | null = null;
+    const localFontAliases = new WeakMap<LocalFontManifest, Map<string, string>>();
+    const loadLocalFontManifest = async (externalSignal?: AbortSignal): Promise<LocalFontManifest> => {
+      localFontManifestPromise ??= fetch("/fonts/manifest.json", { cache: "no-cache", signal: AbortSignal.timeout(5000) })
+        .then(async (response) => {
+          if (!response.ok) throw new Error("The local font manifest is unavailable.");
+          return await response.json() as LocalFontManifest;
+        })
+        .catch(() => {
+          localFontManifestPromise = null;
+          return {};
+        });
+      const manifest = await localFontManifestPromise;
+      if (externalSignal?.aborted) throw new DOMException("Subtitle font loading was aborted.", "AbortError");
+      return manifest;
+    };
+    const normalizeFontName = (value: string) => value.normalize("NFKC").trim().replace(/^@/, "").replace(/[\s_-]+/g, " ").toLowerCase();
+    const findLocalFontUrl = (manifest: LocalFontManifest, fontName: string) => {
+      let aliases = localFontAliases.get(manifest);
+      if (!aliases) {
+        aliases = new Map(Object.entries(manifest).map(([name, url]) => [normalizeFontName(name), url]));
+        localFontAliases.set(manifest, aliases);
+      }
+      const name = normalizeFontName(fontName);
+      return aliases.get(name) || aliases.get(`${name} regular`) || null;
+    };
+    const availableLocalFonts = (content: string, manifest: LocalFontManifest) => {
+      const fonts: Record<string, string> = {
+        "liberation sans": defaultSubtitleFontUrl,
+        "Noto Sans JP": "/fonts/woff2/NotoSansJP-Regular.woff2",
+        "Noto Sans SC": "/fonts/woff2/NotoSansSC-Regular.woff2",
+        ...manifest
+      };
+      const addFont = (name: string) => {
+        const url = findLocalFontUrl(manifest, name);
+        if (url && name.trim()) fonts[name.trim()] = url;
+      };
+      for (const name of ["Noto Serif JP", "Noto Sans JP", "Noto Sans SC", "EB Garamond"]) addFont(name);
+      for (const match of content.matchAll(/\\fn([^\\}]+)/gi)) addFont(match[1]);
+      let section = "";
+      let styleFormat: string[] = [];
+      for (const line of content.split(/\r?\n/)) {
+        const sectionMatch = line.match(/^\s*\[([^\]]+)\]\s*$/);
+        if (sectionMatch) {
+          section = sectionMatch[1].trim().toLowerCase();
+          styleFormat = [];
+          continue;
+        }
+        if (section !== "v4 styles" && section !== "v4+ styles") continue;
+        if (/^\s*Format\s*:/i.test(line)) {
+          styleFormat = line.slice(line.indexOf(":") + 1).split(",").map((field) => field.trim().toLowerCase());
+        } else if (/^\s*Style\s*:/i.test(line)) {
+          const fields = line.slice(line.indexOf(":") + 1).split(",");
+          const fontIndex = styleFormat.indexOf("fontname");
+          addFont(fields[fontIndex >= 0 ? fontIndex : 1]?.trim() || "");
+        }
+      }
+      return fonts;
+    };
+    const fetchGoogleFontResource = async (value: string, externalSignal?: AbortSignal): Promise<Uint8Array | null> => {
+      let source: URL;
+      try {
+        source = new URL(value);
+      } catch {
+        return null;
+      }
+      if (source.protocol !== "https:" || !["fonts.googleapis.com", "fonts.gstatic.com"].includes(source.hostname)) return null;
+      const candidates = [source.href, `/api/public/font?url=${encodeURIComponent(source.href)}`];
+      const controllers = candidates.map(() => new AbortController());
+      const abortRequests = () => controllers.forEach((controller) => controller.abort());
+      if (externalSignal?.aborted) throw new DOMException("Subtitle font loading was aborted.", "AbortError");
+      externalSignal?.addEventListener("abort", abortRequests, { once: true });
+      const timeout = window.setTimeout(abortRequests, 8000);
+      try {
+        return await Promise.any(candidates.map(async (candidate, index) => {
+          const response = await fetch(candidate, { signal: controllers[index].signal, cache: "force-cache" });
+          if (!response.ok) {
+            await response.body?.cancel().catch(() => undefined);
+            throw new Error("Font resource request failed.");
+          }
+          const bytes = new Uint8Array(await response.arrayBuffer());
+          if (!bytes.byteLength) throw new Error("Font resource is empty.");
+          if (source.hostname === "fonts.googleapis.com") {
+            if (!/url\([\"']?https:\/\/fonts\.gstatic\.com\//i.test(new TextDecoder().decode(bytes))) {
+              throw new Error("Font stylesheet is invalid.");
+            }
+          } else {
+            const signature = new TextDecoder().decode(bytes.subarray(0, 4));
+            if (!["wOF2", "wOFF", "OTTO", "ttcf"].includes(signature) && !(bytes[0] === 0 && bytes[1] === 1 && bytes[2] === 0 && bytes[3] === 0)) {
+              throw new Error("Font data is invalid.");
+            }
+          }
+          return bytes;
+        }));
+      } catch {
+        if (externalSignal?.aborted) throw new DOMException("Subtitle font loading was aborted.", "AbortError");
+        return null;
+      } finally {
+        window.clearTimeout(timeout);
+        externalSignal?.removeEventListener("abort", abortRequests);
+        abortRequests();
+      }
+    };
+    const loadGoogleFontSubset = async (family: string, text: string, externalSignal?: AbortSignal) => {
+      const characters = [...new Set([...text].filter((character) => {
+        const point = character.codePointAt(0) || 0;
+        return point >= 0x20 && point !== 0x7f;
+      }))];
+      const chunks: string[] = [];
+      let chunk = "";
+      let encodedLength = 0;
+      for (const character of characters) {
+        const length = encodeURIComponent(character).length;
+        if (encodedLength + length > 3500) {
+          chunks.push(chunk);
+          chunk = "";
+          encodedLength = 0;
+        }
+        chunk += character;
+        encodedLength += length;
+      }
+      if (chunk || !chunks.length) chunks.push(chunk);
+      const results = await Promise.allSettled(chunks.map(async (chunk) => {
+        const url = new URL("https://fonts.googleapis.com/css2");
+        url.searchParams.set("family", family);
+        url.searchParams.set("text", chunk);
+        const cssBytes = await fetchGoogleFontResource(url.href, externalSignal);
+        if (!cssBytes) throw new Error("Google Fonts CSS could not be loaded.");
+        const fontUrl = new TextDecoder().decode(cssBytes).match(/url\([\"']?(https:\/\/[^)\"']+)[\"']?\)/i)?.[1];
+        if (!fontUrl) throw new Error("Google Fonts did not return a font URL.");
+        const font = await fetchGoogleFontResource(fontUrl, externalSignal);
+        if (!font) throw new Error("Google Fonts font data could not be loaded.");
+        return font;
+      }));
+      if (externalSignal?.aborted) throw new DOMException("Subtitle font loading was aborted.", "AbortError");
+      if (results.some((result) => result.status === "rejected")) return [];
+      return results.map((result) => (result as PromiseFulfilledResult<Uint8Array>).value);
+    };
     let ebGaramondFontPromise: Promise<Uint8Array | null> | null = null;
     const loadEbGaramondFont = async () => {
       ebGaramondFontPromise ??= (async () => {
-        const controller = new AbortController();
-        const timer = window.setTimeout(() => controller.abort(), 6000);
         try {
           const glyphs = [
             ...Array.from({ length: 0x5f }, (_, index) => String.fromCodePoint(0x20 + index)),
             ...Array.from({ length: 0x190 }, (_, index) => String.fromCodePoint(0xa0 + index))
           ].join("");
-          const url = new URL("https://fonts.googleapis.com/css2");
-          url.searchParams.set("family", "EB Garamond:wght@400");
-          url.searchParams.set("text", glyphs);
-          const cssResponse = await fetch(url, { signal: controller.signal });
-          if (!cssResponse.ok) return null;
-          const css = await cssResponse.text();
-          const fontUrl = css.match(/url\((https:\/\/[^)]+\.woff2)\)/)?.[1];
-          if (!fontUrl) return null;
-          const fontResponse = await fetch(fontUrl, { signal: controller.signal });
-          return fontResponse.ok ? new Uint8Array(await fontResponse.arrayBuffer()) : null;
+          return (await loadGoogleFontSubset("EB Garamond:wght@400", glyphs))[0] || null;
         } catch {
           return null;
-        } finally {
-          window.clearTimeout(timer);
         }
       })();
       const request = ebGaramondFontPromise;
@@ -1251,6 +1379,7 @@ const showIntro = isEntry && Boolean(introSource) && introMaxSeconds > 0;
       return font ? font.slice() : null;
     };
     const subtitleFontUrls = async (content: string, externalSignal?: AbortSignal) => {
+      const manifest = await loadLocalFontManifest(externalSignal);
       const hasHan = [...content].some((character) => {
         const point = character.codePointAt(0) || 0;
         return (point >= 0x3400 && point <= 0x4dbf)
@@ -1258,75 +1387,29 @@ const showIntro = isEntry && Boolean(introSource) && introMaxSeconds > 0;
           || (point >= 0xf900 && point <= 0xfaff)
           || (point >= 0x20000 && point <= 0x323af);
       });
-      const loadChineseFallback = async () => {
-        if (!hasHan) return [];
-        try {
-          const response = await fetch("/fonts/NotoSansSC-Regular.woff2", externalSignal ? { signal: externalSignal } : undefined);
-          return response.ok ? [new Uint8Array(await response.arrayBuffer())] : [];
-        } catch (error) {
+      const hasKana = [...content].some((character) => {
+        const point = character.codePointAt(0) || 0;
+        return point >= 0x3040 && point <= 0x30ff;
+      });
+      const [serifFonts, englishFont] = await Promise.all([
+        loadGoogleFontSubset("Noto Serif JP:wght@400", content, externalSignal).catch((error) => {
           if (externalSignal?.aborted) throw error;
           return [];
-        }
-      };
-      const characters = [...new Set([...content].filter((character) => {
-        const point = character.codePointAt(0) || 0;
-        return point >= 0x20 && point !== 0x7f;
-      }))];
-      const chunks = Array.from(
-        { length: Math.max(1, Math.ceil(characters.length / 700)) },
-        (_, part) => characters.slice(part * 700, (part + 1) * 700).join("")
-      );
-      const controller = new AbortController();
-      const timer = window.setTimeout(() => controller.abort(), 6000);
-      const abortGoogleFonts = () => controller.abort();
-      externalSignal?.addEventListener("abort", abortGoogleFonts, { once: true });
-      const englishFontPromise = loadEbGaramondFont();
-      try {
-        const urls = await Promise.all(chunks.map(async (text) => {
-          const url = new URL("https://fonts.googleapis.com/css2");
-          url.searchParams.set("family", "Noto Serif JP:wght@400");
-          url.searchParams.set("text", text);
-          const response = await fetch(url, { signal: controller.signal });
-          if (!response.ok) throw new Error("Font CSS request failed.");
-          const css = await response.text();
-          const font = css.match(/url\((https:\/\/[^)]+)\)/)?.[1];
-          if (!font) throw new Error("Font URL was not found.");
-          return font;
-        }));
-        const fonts = await Promise.all(urls.map(async (url) => {
-          const response = await fetch(url, { signal: controller.signal });
-          if (!response.ok) throw new Error("Font request failed.");
-          return new Uint8Array(await response.arrayBuffer());
-        }));
-        const [chineseFonts, englishFont] = await Promise.all([loadChineseFallback(), englishFontPromise]);
-        if (externalSignal?.aborted) throw new DOMException("Subtitle font loading was aborted.", "AbortError");
-        return { fonts: [...fonts, ...chineseFonts, ...(englishFont ? [englishFont] : [])], defaultFont: "Noto Serif JP" };
-      } catch {
-        if (externalSignal?.aborted) throw new DOMException("Subtitle font loading was aborted.", "AbortError");
-        const kana = [...content].filter((character) => {
-          const point = character.codePointAt(0) || 0;
-          return point >= 0x3040 && point <= 0x30ff;
-        }).length;
-        const han = [...content].filter((character) => {
-          const point = character.codePointAt(0) || 0;
-          return point >= 0x4e00 && point <= 0x9fff;
-        }).length;
-        const japanese = kana * 3 > han;
-        const url = japanese ? "/fonts/NotoSansJP-Regular.woff2" : "/fonts/NotoSansSC-Regular.woff2";
-        const response = await fetch(url, externalSignal ? { signal: externalSignal } : undefined);
-        const fonts = response.ok ? [new Uint8Array(await response.arrayBuffer())] : [];
-        const [chineseFonts, englishFont] = await Promise.all([loadChineseFallback(), englishFontPromise]);
-        if (externalSignal?.aborted) throw new DOMException("Subtitle font loading was aborted.", "AbortError");
-        return {
-          fonts: [...fonts, ...chineseFonts, ...(englishFont ? [englishFont] : [])],
-          defaultFont: japanese ? "Noto Sans JP" : "Noto Sans SC"
-        };
-      } finally {
-        window.clearTimeout(timer);
-        externalSignal?.removeEventListener("abort", abortGoogleFonts);
-      }
+        }),
+        /[A-Za-z\u00c0-\u024f]/.test(content)
+          ? loadEbGaramondFont()
+          : Promise.resolve(null)
+      ]);
+      if (externalSignal?.aborted) throw new DOMException("Subtitle font loading was aborted.", "AbortError");
+      const localFonts = availableLocalFonts(content, manifest);
+      const localSerif = findLocalFontUrl(manifest, "Noto Serif JP");
+      const defaultFont = (localSerif || serifFonts.length) ? "Noto Serif JP" : hasKana ? "Noto Sans JP" : hasHan ? "Noto Sans SC" : "liberation sans";
+      const fonts: Array<Uint8Array | string> = [...serifFonts, ...(englishFont ? [englishFont] : [])];
+      if (hasHan) fonts.push(localFonts["Noto Sans SC"]);
+      if (!serifFonts.length) fonts.push(localSerif || localFonts[defaultFont]);
+      return { fonts: [...new Set(fonts)], defaultFont, availableFonts: localFonts, manifest };
     };
-    const normalizeAssFonts = (content: string, defaultFont: string, movi = false) => {
+    const normalizeAssFonts = (content: string, defaultFont: string, movi = false, manifest: LocalFontManifest = {}) => {
       const hasKana = (value: string) => /[\u3040-\u30ff\uff66-\uff9f]/.test(value);
       const hasHan = (value: string) => /[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]/.test(value);
       const languageFor = (styleName: string, declaredFont: string, text = "") => {
@@ -1350,6 +1433,7 @@ const showIntro = isEntry && Boolean(introSource) && introMaxSeconds > 0;
         return language === "zh" ? 62 : language === "ja" ? (movi ? 48 : 52) : 56;
       };
       const fontFor = (styleName: string, declaredFont: string, text = "") => {
+        if (declaredFont && findLocalFontUrl(manifest, declaredFont)) return declaredFont;
         const language = languageFor(styleName, declaredFont, text);
         return language === "zh" ? "Noto Sans SC" : language === "ja" ? "Noto Serif JP" : language === "en" ? "EB Garamond" : defaultFont;
       };
@@ -1357,7 +1441,7 @@ const showIntro = isEntry && Boolean(introSource) && introMaxSeconds > 0;
         const hasFontOverride = /\\fn[^\\}]+/i.test(text);
         const hasSizeOverride = /\\fs[+-]?\d+(?:\.\d+)?/i.test(text);
         let output = text
-          .replace(/\\fn[^\\}]*(?=\\|})/gi, `\\fn${fontName}`)
+          .replace(/\\fn([^\\}]*)(?=\\|})/gi, (_tag, declaredFont: string) => `\\fn${findLocalFontUrl(manifest, declaredFont) ? declaredFont.trim() : fontName}`)
           .replace(/\\fs[+-]?\d+(?:\.\d+)?/gi, `\\fs${fontSize}`);
         const missingOverrides = `${hasFontOverride ? "" : `\\fn${fontName}`}${hasSizeOverride ? "" : `\\fs${fontSize}`}`;
         if (!missingOverrides) return output;
@@ -2524,7 +2608,7 @@ const showIntro = isEntry && Boolean(introSource) && introMaxSeconds > 0;
           try {
             const font = await subtitleFontUrls(s.externalSubtitleRaw, signal);
             if (!isCurrentItemLoad(request, route, signal)) return false;
-            await renderer.configureExternal(s.externalSubtitleRaw, font.fonts, font.defaultFont, moviSubtitleScale());
+            await renderer.configureExternal(s.externalSubtitleRaw, font.fonts, font.defaultFont, moviSubtitleScale(), font.availableFonts, font.manifest);
             renderSubtitleOptions();
             return true;
           } catch (error) {
@@ -2682,12 +2766,14 @@ const showIntro = isEntry && Boolean(introSource) && introMaxSeconds > 0;
           subtitleFontUrls(rawSubtitle, signal)
         ]);
         if (!isCurrentItemLoad(request, route, signal)) return;
-        const subContent = normalizeAssFonts(rawSubtitle, font.defaultFont);
+        const subContent = normalizeAssFonts(rawSubtitle, font.defaultFont, false, font.manifest);
         ass = new JASSUBModule({
           video: media,
           subContent,
           fonts: font.fonts,
-          defaultFont: font.defaultFont
+          availableFonts: font.availableFonts,
+          defaultFont: font.defaultFont,
+          queryFonts: "local"
         });
         if (!isCurrentItemLoad(request, route, signal)) {
           if (s.ass === ass) s.ass = null;
@@ -2758,6 +2844,8 @@ const showIntro = isEntry && Boolean(introSource) && introMaxSeconds > 0;
       private onFailure: (() => void) | null;
       private externalMode: boolean;
       private failureReported = false;
+      private fontManifest: LocalFontManifest = {};
+      private subtitleHeader = "";
 
       constructor(fonts: Uint8Array[], onFailure?: () => void, externalMode = false) {
         this.fonts = fonts;
@@ -2800,23 +2888,26 @@ const showIntro = isEntry && Boolean(introSource) && introMaxSeconds > 0;
         }
 
         try {
-          const englishFont = await loadEbGaramondFont();
-          const script = scaleAssSubtitle(normalizeAssFonts(header, "Noto Sans SC", true), moviSubtitleScale());
-          await this.configureScript(script, [...this.fonts, ...(fonts || []), ...(englishFont ? [englishFont] : [])], "Noto Sans SC");
+          const [englishFont, manifest] = await Promise.all([loadEbGaramondFont(), loadLocalFontManifest()]);
+          this.fontManifest = manifest;
+          this.subtitleHeader = header;
+          const localFonts = availableLocalFonts(header, manifest);
+          const script = scaleAssSubtitle(normalizeAssFonts(header, "Noto Sans SC", true, manifest), moviSubtitleScale());
+          await this.configureScript(script, [...this.fonts, ...(fonts || []), ...(englishFont ? [englishFont] : []), localFonts["Noto Sans SC"]], "Noto Sans SC", localFonts);
         } catch (error) {
           this.reportFailure();
           throw error;
         }
       }
 
-      async configureExternal(content: string, fonts: Uint8Array[], defaultFont: string, fontSizeScale: number) {
-        const script = scaleAssSubtitle(normalizeAssFonts(content, defaultFont, true), fontSizeScale).replace(/^\uFEFF/, "").replace(/\r\n?/g, "\n").trim();
+      async configureExternal(content: string, fonts: Array<Uint8Array | string>, defaultFont: string, fontSizeScale: number, availableFonts: Record<string, string>, manifest: LocalFontManifest) {
+        const script = scaleAssSubtitle(normalizeAssFonts(content, defaultFont, true, manifest), fontSizeScale).replace(/^\uFEFF/, "").replace(/\r\n?/g, "\n").trim();
         if (!/^\s*\[Script Info\]/im.test(script) || !/^\s*\[Events\]/im.test(script) || !/^\s*Dialogue\s*:/im.test(script)) {
           throw new Error("The external subtitle is not a complete ASS/SSA script.");
         }
         if (!this.overlay) throw new Error("The Movi subtitle overlay is unavailable.");
         try {
-          await this.configureScript(script, [...this.fonts, ...fonts], defaultFont);
+          await this.configureScript(script, [...this.fonts, ...fonts], defaultFont, availableFonts);
           if (!this.ass) throw new Error("The ASS renderer stopped before initialization completed.");
         } catch (error) {
           this.reportFailure();
@@ -2824,7 +2915,7 @@ const showIntro = isEntry && Boolean(introSource) && introMaxSeconds > 0;
         }
       }
 
-      private async configureScript(script: string, fonts: Uint8Array[], defaultFont: string) {
+      private async configureScript(script: string, fonts: Array<Uint8Array | string>, defaultFont: string, availableFonts: Record<string, string> = {}) {
         const generation = ++this.generation;
         this.failureReported = false;
         const previous = this.ass;
@@ -2854,8 +2945,10 @@ const showIntro = isEntry && Boolean(introSource) && introMaxSeconds > 0;
           subContent: script,
           fonts,
           availableFonts: {
-            "Noto Sans JP": "/fonts/NotoSansJP-Regular.woff2",
-            "Noto Sans SC": "/fonts/NotoSansSC-Regular.woff2"
+            "liberation sans": defaultSubtitleFontUrl,
+            "Noto Sans JP": "/fonts/woff2/NotoSansJP-Regular.woff2",
+            "Noto Sans SC": "/fonts/woff2/NotoSansSC-Regular.woff2",
+            ...availableFonts
           },
           defaultFont,
           queryFonts: "local"
@@ -2884,7 +2977,7 @@ const showIntro = isEntry && Boolean(introSource) && introMaxSeconds > 0;
           const end = Math.max(start + 0.01, start + duration);
           const dialogue = `Dialogue: ${fields[1]},${assTime(start)},${assTime(end)},${fields.slice(2).join(",")}`;
           const eventScript = `[Events]\nFormat: Layer,Start,End,Style,Name,MarginL,MarginR,MarginV,Effect,Text\n${dialogue}`;
-          const normalizedDialogue = normalizeAssFonts(eventScript, "Noto Sans SC", true).split("\n").at(-1) || dialogue;
+          const normalizedDialogue = normalizeAssFonts(`${this.subtitleHeader}\n${eventScript}`, "Noto Sans SC", true, this.fontManifest).split("\n").at(-1) || dialogue;
           await ass.renderer.processData(scaleAssSubtitle(normalizedDialogue, moviSubtitleScale()));
         }).catch((error) => {
           console.warn("Could not pass an embedded ASS subtitle packet to JASSUB.", error);

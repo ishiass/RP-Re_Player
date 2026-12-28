@@ -5,7 +5,9 @@
   "private": true,
   "type": "module",
   "scripts": {
+    "prebuild": "node scripts/generate-font-manifest.mjs",
     "dev": "npm run cf:dev",
+    "preastro:dev": "node scripts/generate-font-manifest.mjs",
     "astro:dev": "astro dev --host 0.0.0.0",
     "build": "astro check && astro build",
     "preview": "wrangler dev --config dist/server/wrangler.json --ip 127.0.0.1",
@@ -32,6 +34,7 @@
   },
   "devDependencies": {
     "@cloudflare/workers-types": "latest",
+    "fontkitten": "1.0.3",
     "wrangler": "4.159.0"
   }
 }
