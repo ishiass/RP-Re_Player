@@ -6,7 +6,9 @@ import { create } from "fontkitten";
 const publicPath = fileURLToPath(new URL("../public/", import.meta.url));
 const fontsDirectory = path.join(publicPath, "fonts");
 const supportedExtensions = new Set([".otc", ".otf", ".ttc", ".ttf", ".woff", ".woff2"]);
+const unsupportedFontExtensions = new Set([".dfont", ".eot", ".fnt", ".fon", ".pfb", ".pfm"]);
 const candidates = [];
+const skipped = [];
 
 async function collect(directory) {
   const entries = await readdir(directory, { withFileTypes: true });
@@ -17,10 +19,21 @@ async function collect(directory) {
       await collect(filePath);
       continue;
     }
-    if (!entry.isFile() || !supportedExtensions.has(path.extname(entry.name).toLowerCase())) continue;
+    if (!entry.isFile()) continue;
+    const extension = path.extname(entry.name).toLowerCase();
+    if (!supportedExtensions.has(extension)) {
+      if (unsupportedFontExtensions.has(extension)) {
+        skipped.push({ file: path.relative(publicPath, filePath), reason: `.${extension.slice(1)} is not supported by the web/JASSUB font loader` });
+      }
+      continue;
+    }
     try {
       const font = create(await readFile(filePath));
       const faces = font.isCollection ? font.fonts : [font];
+      if (!faces.length) {
+        skipped.push({ file: path.relative(publicPath, filePath), reason: "the font contains no usable faces" });
+        continue;
+      }
       const relativePath = path.relative(publicPath, filePath).split(path.sep).map(encodeURIComponent).join("/");
       for (const face of faces) {
         const records = face.name?.records || {};
@@ -40,7 +53,7 @@ async function collect(directory) {
         });
       }
     } catch (error) {
-      throw new Error(`Could not index font ${path.relative(publicPath, filePath)}.`, { cause: error });
+      skipped.push({ file: path.relative(publicPath, filePath), reason: `font parsing failed: ${error.message}` });
     }
   }
 }
@@ -69,3 +82,7 @@ for (const candidate of candidates) {
 const output = path.join(fontsDirectory, "manifest.json");
 await writeFile(output, `${JSON.stringify(manifest)}\n`);
 console.log(`Indexed ${candidates.length} font faces with ${Object.keys(manifest).length} aliases in public/fonts/manifest.json.`);
+if (skipped.length) {
+  console.warn(`Skipped ${skipped.length} unusable font files:`);
+  for (const item of skipped) console.warn(`- ${item.file}: ${item.reason}`);
+}
